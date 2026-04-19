@@ -1,0 +1,213 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: S3 Files demo — file system mounted on Lambda for real POSIX file I/O
+
+Parameters:
+  BucketName:
+    Type: String
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+
+Resources:
+
+  # ── S3 bucket ────────────────────────────────────────────────────────────────
+
+  S3FilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration:
+        Status: Enabled
+
+  # ── IAM role assumed by S3 Files to access the bucket ────────────────────────
+
+  S3FilesServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowS3FilesAssumeRole
+            Effect: Allow
+            Principal:
+              Service: elasticfilesystem.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:s3files:${AWS::Region}:${AWS::AccountId}:file-system/*
+      Policies:
+        - PolicyName: S3FilesAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: S3BucketPermissions
+                Effect: Allow
+                Action: [s3:ListBucket, s3:ListBucketVersions]
+                Resource: !Sub arn:aws:s3:::${BucketName}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: S3ObjectPermissions
+                Effect: Allow
+                Action: [s3:AbortMultipartUpload, s3:DeleteObject*, s3:GetObject*, s3:List*, s3:PutObject*]
+                Resource: !Sub arn:aws:s3:::${BucketName}/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: EventBridgeManage
+                Effect: Allow
+                Action: [events:DeleteRule, events:DisableRule, events:EnableRule, events:PutRule, events:PutTargets, events:RemoveTargets]
+                Resource: arn:aws:events:*:*:rule/DO-NOT-DELETE-S3-Files*
+                Condition:
+                  StringEquals:
+                    events:ManagedBy: elasticfilesystem.amazonaws.com
+              - Sid: EventBridgeRead
+                Effect: Allow
+                Action: [events:DescribeRule, events:ListRuleNamesByTarget, events:ListRules, events:ListTargetsByRule]
+                Resource: arn:aws:events:*:*:rule/*
+
+  # ── VPC ──────────────────────────────────────────────────────────────────────
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref RouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref RouteTable
+
+  # ── Security groups (defined separately to avoid circular refs) ───────────────
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda - S3 Files demo
+      VpcId: !Ref VPC
+
+  MountTargetSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: S3 Files mount target
+      VpcId: !Ref VPC
+
+  LambdaEgressNFS:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt LambdaSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !GetAtt MountTargetSecurityGroup.GroupId
+
+  MountTargetIngressNFS:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt MountTargetSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      SourceSecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId
+
+  # ── Custom resource: provisions file system, mount target, access point ───────
+
+  SetupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: setup-handler.handler
+      Timeout: 300
+      Policies:
+        - arn:aws:iam::aws:policy/AmazonS3FilesFullAccess
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub arn:aws:s3:::${BucketName}/*
+
+  FileSystemResource:
+    Type: AWS::CloudFormation::CustomResource
+    DependsOn:
+      - S3FilesBucket
+      - S3FilesServiceRole
+      - MountTargetIngressNFS
+      - LambdaEgressNFS
+    Properties:
+      ServiceToken: !GetAtt SetupFunction.Arn
+      BucketName: !Ref BucketName
+      RoleArn: !GetAtt S3FilesServiceRole.Arn
+      SubnetId: !Ref PrivateSubnet
+      SecurityGroupId: !GetAtt MountTargetSecurityGroup.GroupId
+
+  # ── Demo Lambda: mounted file system, real POSIX file I/O ─────────────────────
+
+  DemoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.handler
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref BucketName
+          FILE_SYSTEM_ID: !GetAtt FileSystemResource.FileSystemId
+          MOUNT_PATH: /mnt/s3files
+      VpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+      FileSystemConfigs:
+        - Arn: !GetAtt FileSystemResource.AccessPointArn
+          LocalMountPath: /mnt/s3files
+      FunctionUrlConfig:
+        AuthType: NONE
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [s3files:ClientMount, s3files:ClientWrite]
+              Resource: '*'
+            - Effect: Allow
+              Action: [s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+              Resource:
+                - !Sub arn:aws:s3:::${BucketName}
+                - !Sub arn:aws:s3:::${BucketName}/*
+
+Outputs:
+  FunctionUrl:
+    Value: !GetAtt DemoFunctionUrl.FunctionUrl
+  FileSystemId:
+    Value: !GetAtt FileSystemResource.FileSystemId
